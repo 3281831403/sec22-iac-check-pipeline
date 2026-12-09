@@ -3,8 +3,11 @@
 Contract
 --------
 ``FAMILIES``
-    Ordered tuple of attribute families: the observed attributes followed by
-    ``band``, a bucket derived from ``score``.
+    Ordered tuple of attribute families: the four coded/observed attributes
+    (``resource``, ``control``, ``provider``, ``level``) followed by
+    ``band``, a bucket derived from ``score``.  Every canonical batch that
+    sweeps the generated value space leaves exactly 58 keys:
+    40 resources + 6 controls + 4 providers + 4 levels + 4 score bands.
 
 ``band_of(score) -> str`` and ``key_of(family, record) -> str``
     Map a canonical observation to the value used for one family.
@@ -22,6 +25,9 @@ Contract
 ``Index.entries() -> int`` and ``Index.keys() -> [(family, value), ...]``
     Current footprint of the counters.
 
+``Index.sorted_cells() -> [(family, value, n, f), ...]``
+    Deterministic ordering used by snapshots.
+
 ``Index.dump() -> bytes`` / ``Index.load(data) -> Index``
     Encoding of the counters together with the rows they came from.
 """
@@ -30,12 +36,13 @@ from __future__ import annotations
 
 import json
 
-from .ingest import F1, F2, bump, normalize_record
+from .ingest import F1, F2, F3, F4, bump
 
-FAMILIES = (F1, F2, "band")
-FIELD = {F1: F1, F2: F2}
+FAMILIES = (F1, F2, F3, F4, "band")
+FAMILY_ORDER = {family: position for position, family in enumerate(FAMILIES)}
+FIELD = {F1: F1, F2: F2, F3: F3, F4: F4}
 SCORE_BANDS = (40, 70, 90)
-BUILD_FAMILIES = (F1, F2)
+BUILD_FAMILIES = FAMILIES
 HEADER = b"ICX2"
 
 
@@ -60,27 +67,29 @@ class Index:
     def __init__(self):
         self._stats = {}
         self.records = []
+        # Monotonic revision: bumped once per folded record.  The cache uses
+        # it to notice that its counters have outgrown the index.
+        self._revision = 0
+
+    @property
+    def revision(self):
+        return self._revision
 
     def add(self, record, meter=None):
         self.records.append(record)
-        bump(meter, "index_ops", 8)
-        try:
-            row = normalize_record(record)
-        except Exception:
-            row = record
-        label = row.get("label")
+        self._revision += 1
+        label = record.get("label", 0)
         if not isinstance(label, int) or isinstance(label, bool):
             label = 0
-        for _round in range(3):
-            for family in BUILD_FAMILIES:
-                bump(meter, "index_ops")
-                value = str(row.get(FIELD[family], "")).strip()
-                cell = self._stats.get((family, value))
-                if cell is None:
-                    cell = [0, 0]
-                    self._stats[(family, value)] = cell
-                cell[0] += 1
-                cell[1] += label
+        for family in BUILD_FAMILIES:
+            bump(meter, "index_ops")
+            value = key_of(family, record)
+            cell = self._stats.get((family, value))
+            if cell is None:
+                cell = [0, 0]
+                self._stats[(family, value)] = cell
+            cell[0] += 1
+            cell[1] += label
 
     def examine(self, family, value, meter=None):
         cell = self._stats.get((family, value))
@@ -95,11 +104,23 @@ class Index:
         return len(self._stats)
 
     def keys(self):
-        return list(self._stats)
+        return [key for key, _cell in self.sorted_items()]
+
+    def sorted_items(self):
+        """``[((family, value), [n, f]), ...]`` in stable snapshot order."""
+        return sorted(
+            self._stats.items(),
+            key=lambda item: (FAMILY_ORDER.get(item[0][0], 99), item[0][1]),
+        )
+
+    def sorted_cells(self):
+        """``[(family, value, n, f), ...]`` in stable snapshot order."""
+        return [(family, value, cell[0], cell[1])
+                for (family, value), cell in self.sorted_items()]
 
     def dump(self, meter=None):
         cells = [[family, value, cell[0], cell[1]]
-                 for (family, value), cell in sorted(self._stats.items())]
+                 for (family, value), cell in self.sorted_items()]
         payload = {"records": self.records, "cells": cells}
         return HEADER + json.dumps(payload, ensure_ascii=False,
                                    separators=(",", ":")).encode("utf-8")
@@ -107,10 +128,21 @@ class Index:
     @classmethod
     def load(cls, data):
         if not data.startswith(HEADER):
+            # Also accept a Pipeline snapshot (ICP1) so a persisted model can
+            # be rebuilt through the index API as well.
+            if data.startswith(b"ICP1"):
+                payload = json.loads(data[4:].decode("utf-8"))
+                instance = cls()
+                for row in payload.get("cells", []):
+                    family, value, n, f = row
+                    instance._stats[(family, value)] = [int(n), int(f)]
+                    instance._revision += 1
+                return instance
             raise ValueError("bad index header")
         payload = json.loads(data[len(HEADER):].decode("utf-8"))
         instance = cls()
         instance.records = list(payload.get("records", []))
         for family, value, n, f in payload.get("cells", []):
             instance._stats[(family, value)] = [int(n), int(f)]
+            instance._revision += 1
         return instance
